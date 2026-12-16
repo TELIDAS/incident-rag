@@ -213,6 +213,10 @@ _ISSUE_FIELDS = """
   labels(first: 20) { nodes { name } }
   timelineItems(first: 10, itemTypes: [MARKED_AS_DUPLICATE_EVENT]) {
     nodes { ... on MarkedAsDuplicateEvent {
+      duplicate {
+        ... on Issue { __typename number createdAt repository { nameWithOwner } }
+        ... on PullRequest { __typename number }
+      }
       canonical {
         ... on Issue { number createdAt repository { nameWithOwner } }
         ... on PullRequest { number createdAt repository { nameWithOwner } }
@@ -262,9 +266,17 @@ class RepoDuplicateReport:
 def find_original(issue: dict, repo: str) -> tuple[int | None, str, datetime | None]:
     """Pick the original for a duplicate issue: the duplicate event first, then comments."""
     for event in issue.get("timelineItems", {}).get("nodes", []):
-        canonical = (event or {}).get("canonical") or {}
+        event = event or {}
+        canonical = event.get("canonical") or {}
+        duplicate = event.get("duplicate") or {}
         canonical_repo = (canonical.get("repository") or {}).get("nameWithOwner", "")
-        if canonical.get("number") and canonical_repo.lower() == repo.lower():
+        # The event shows on both timelines; keep it only where this issue is the duplicate.
+        if (
+            canonical.get("number")
+            and canonical["number"] != issue["number"]
+            and duplicate.get("number") == issue["number"]
+            and canonical_repo.lower() == repo.lower()
+        ):
             return canonical["number"], "event", parse_github_datetime(canonical.get("createdAt"))
     for comment in issue.get("comments", {}).get("nodes", []):
         refs = extract_duplicate_refs(comment.get("body", ""), repo)
@@ -274,10 +286,38 @@ def find_original(issue: dict, repo: str) -> tuple[int | None, str, datetime | N
     return None, "", None
 
 
+def reverse_event_pairs(issue: dict, repo: str) -> list[tuple[int, datetime | None]]:
+    """Duplicates that point at `issue`, seen as events on the original's timeline."""
+    found = []
+    for event in issue.get("timelineItems", {}).get("nodes", []):
+        event = event or {}
+        canonical = event.get("canonical") or {}
+        duplicate = event.get("duplicate") or {}
+        duplicate_repo = (duplicate.get("repository") or {}).get("nameWithOwner", "")
+        if (
+            canonical.get("number") == issue["number"]
+            and duplicate.get("__typename") == "Issue"
+            and duplicate.get("number") not in (None, issue["number"])
+            and duplicate_repo.lower() == repo.lower()
+        ):
+            found.append((duplicate["number"], parse_github_datetime(duplicate.get("createdAt"))))
+    return found
+
+
+_METHOD_PRIORITY = {"event": 0, "event_on_original": 1, "comment": 2}
+
+
 def collect_repo_duplicates(
     client: GitHubClient, repo: str, since: date, until: date
 ) -> RepoDuplicateReport:
-    """Find duplicate → original issue pairs in one repository."""
+    """Find duplicate → original issue pairs in one repository.
+
+    Candidates come from three searches: "duplicate of" in comments, duplicate-like
+    labels, and reason:duplicate. For each candidate the original is taken from the
+    MarkedAsDuplicateEvent, else from a "Duplicate of #N" comment. Events seen on an
+    original's timeline add pairs whose duplicate the searches missed.
+    One original per duplicate; event beats comment.
+    """
     labels = [
         label["name"]
         for label in client.rest_paginated(f"/repos/{repo}/labels")
@@ -293,43 +333,52 @@ def collect_repo_duplicates(
             candidates.add(item["number"])
 
     details = fetch_issue_details(client, repo, sorted(candidates))
-    pairs: list[DuplicatePair] = []
-    unresolved_originals: list[tuple[dict, int, str]] = []
-    by_method = {"event": 0, "comment": 0, "unresolved": 0}
+    # duplicate number -> (original, method, duplicate_created, original_created)
+    chosen: dict[int, tuple[int, str, datetime | None, datetime | None]] = {}
+
+    def offer(dup: int, orig: int, method: str, dup_at, orig_at) -> None:
+        current = chosen.get(dup)
+        if current is None or _METHOD_PRIORITY[method] < _METHOD_PRIORITY[current[1]]:
+            chosen[dup] = (orig, method, dup_at, orig_at)
+
+    unresolved = 0
     for number in sorted(details):
         issue = details[number]
         if issue.get("__typename") != "Issue":
             continue
+        issue_created = parse_github_datetime(issue["createdAt"])
+        for dup, dup_created in reverse_event_pairs(issue, repo):
+            offer(dup, number, "event_on_original", dup_created, issue_created)
         original, method, original_created = find_original(issue, repo)
         if original is None:
-            by_method["unresolved"] += 1
+            if number not in chosen:
+                unresolved += 1
             continue
-        by_method[method] += 1
-        if original_created is None:
-            unresolved_originals.append((issue, original, method))
-            continue
-        pairs.append(
-            DuplicatePair(
-                repo=repo,
-                duplicate_id=str(number),
-                original_id=str(original),
-                duplicate_created_at=parse_github_datetime(issue["createdAt"]),
-                original_created_at=original_created,
-                evidence=method,
-            )
-        )
+        offer(number, original, method, issue_created, original_created)
 
-    originals = fetch_issue_details(client, repo, sorted({o for _, o, _ in unresolved_originals}))
-    for issue, original, method in unresolved_originals:
-        original_node = originals.get(original) or {}
+    missing = sorted({o for o, _, _, o_at in chosen.values() if o_at is None})
+    originals = fetch_issue_details(client, repo, missing)
+    pairs = []
+    by_method = {"event": 0, "event_on_original": 0, "comment": 0, "unresolved": unresolved}
+    for dup, (orig, method, dup_at, orig_at) in sorted(chosen.items()):
+        if orig_at is None:
+            orig_at = parse_github_datetime((originals.get(orig) or {}).get("createdAt"))
+        by_method[method] += 1
+        node = details.get(dup) or {}
+        labelled = any(
+            "dup" in (label or {}).get("name", "").lower()
+            for label in node.get("labels", {}).get("nodes", [])
+        )
+        confirmed = method != "comment" or node.get("stateReason") == "DUPLICATE" or labelled
         pairs.append(
             DuplicatePair(
                 repo=repo,
-                duplicate_id=str(issue["number"]),
-                original_id=str(original),
-                duplicate_created_at=parse_github_datetime(issue["createdAt"]),
-                original_created_at=parse_github_datetime(original_node.get("createdAt")),
+                duplicate_id=str(dup),
+                original_id=str(orig),
+                duplicate_created_at=dup_at,
+                original_created_at=orig_at,
                 evidence=method,
+                confirmed=confirmed,
             )
         )
     return RepoDuplicateReport(repo, labels, len(candidates), pairs, by_method)

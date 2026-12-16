@@ -16,7 +16,11 @@ class Incident:
     title: str
     body: str
     created_at: datetime
+    # Files the fix changed, when a fix is known (SWE-bench patch, closing PR).
     files: tuple[str, ...] = ()
+    # Unified diff of the fix, when the source has one (SWE-bench only for now).
+    patch: str = ""
+    url: str = ""
     extra: dict[str, str] = field(default_factory=dict)
 
 
@@ -30,6 +34,9 @@ class DuplicatePair:
     duplicate_created_at: datetime | None = None
     original_created_at: datetime | None = None
     evidence: str = ""
+    # True when the tracker itself says "duplicate" (closed-as-duplicate state,
+    # duplicate label or resolution, or a marked-as-duplicate event), not just a comment.
+    confirmed: bool = False
 
 
 @runtime_checkable

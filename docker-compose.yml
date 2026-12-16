@@ -1,0 +1,26 @@
+# Local Postgres with pgvector for incident-rag only.
+# Listens on 127.0.0.1:55432 so it does not clash with a Postgres server on 5432.
+# The password is a local development value, not a secret: the port is bound to localhost.
+name: incident-rag
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.0-pg16
+    container_name: incident-rag-pg
+    environment:
+      POSTGRES_USER: incident_rag
+      POSTGRES_PASSWORD: incident_rag
+      POSTGRES_DB: incident_rag
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U incident_rag -d incident_rag"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+volumes:
+  pgdata:

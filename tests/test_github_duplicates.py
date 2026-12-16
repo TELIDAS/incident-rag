@@ -1,4 +1,8 @@
-from incident_rag.sources.github_duplicates import extract_duplicate_refs, find_original
+from incident_rag.sources.github_duplicates import (
+    extract_duplicate_refs,
+    find_original,
+    reverse_event_pairs,
+)
 
 REPO = "psf/requests"
 
@@ -43,11 +47,12 @@ def test_find_original_prefers_duplicate_event():
         "timelineItems": {
             "nodes": [
                 {
+                    "duplicate": {"number": 5},
                     "canonical": {
                         "number": 2,
                         "createdAt": "2020-01-01T00:00:00Z",
                         "repository": {"nameWithOwner": REPO},
-                    }
+                    },
                 }
             ]
         },
@@ -74,3 +79,62 @@ def test_find_original_falls_back_to_comment_and_skips_self():
 
     # Then the comment reference to another issue is used
     assert (number, method, created) == (3, "comment", None)
+
+
+def test_find_original_ignores_event_seen_on_the_original():
+    # Given issue 2's timeline, which shows "issue 7 marked as duplicate of 2"
+    issue = {
+        "number": 2,
+        "timelineItems": {
+            "nodes": [
+                {
+                    "duplicate": {
+                        "__typename": "Issue",
+                        "number": 7,
+                        "createdAt": "2021-01-01T00:00:00Z",
+                        "repository": {"nameWithOwner": REPO},
+                    },
+                    "canonical": {
+                        "number": 2,
+                        "createdAt": "2020-01-01T00:00:00Z",
+                        "repository": {"nameWithOwner": REPO},
+                    },
+                }
+            ]
+        },
+        "comments": {"nodes": []},
+    }
+
+    # When the original is resolved
+    # Then issue 2 is not reported as a duplicate of itself
+    assert find_original(issue, REPO) == (None, "", None)
+
+
+def test_reverse_event_pairs_reads_duplicates_from_original_timeline():
+    # Given issue 2's timeline showing "issue 7 marked as duplicate of 2"
+    issue = {
+        "number": 2,
+        "timelineItems": {
+            "nodes": [
+                {
+                    "duplicate": {
+                        "__typename": "Issue",
+                        "number": 7,
+                        "createdAt": "2021-01-01T00:00:00Z",
+                        "repository": {"nameWithOwner": REPO},
+                    },
+                    "canonical": {"number": 2, "repository": {"nameWithOwner": REPO}},
+                },
+                {
+                    "duplicate": {"__typename": "PullRequest", "number": 8},
+                    "canonical": {"number": 2, "repository": {"nameWithOwner": REPO}},
+                },
+            ]
+        },
+    }
+
+    # When reverse pairs are read
+    pairs = reverse_event_pairs(issue, REPO)
+
+    # Then issue 7 is returned with its date, and the pull request is skipped
+    assert [(n, d.year) for n, d in pairs] == [(7, 2021)]

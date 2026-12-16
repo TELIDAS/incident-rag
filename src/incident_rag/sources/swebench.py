@@ -61,10 +61,16 @@ def has_traceback(text: str, *, strict: bool = True) -> bool:
     return not strict and bool(_TRACEBACK_FRAME.search(text or ""))
 
 
-def row_to_incident(row: dict) -> Incident:
+def pr_number(instance_id: str) -> int:
+    """SWE-bench instance ids end with the PR number: "django__django-11099" -> 11099."""
+    return int(instance_id.rsplit("-", 1)[1])
+
+
+def row_to_incident(row: dict, split: str = "") -> Incident:
     """Map one SWE-bench row to an Incident. The first line of the issue is the title."""
     statement = row["problem_statement"] or ""
     title, _, body = statement.partition("\n")
+    test_files = sorted(files_in_patch(row.get("test_patch") or ""))
     return Incident(
         source="swebench",
         incident_id=row["instance_id"],
@@ -73,7 +79,15 @@ def row_to_incident(row: dict) -> Incident:
         body=body.strip(),
         created_at=parse_created_at(row["created_at"]),
         files=tuple(sorted(files_in_patch(row["patch"]))),
-        extra={"base_commit": row["base_commit"], "version": row["version"] or ""},
+        patch=row["patch"] or "",
+        url=f"https://github.com/{row['repo']}/pull/{pr_number(row['instance_id'])}",
+        extra={
+            "split": split,
+            "base_commit": row["base_commit"],
+            "version": row["version"] or "",
+            "fail_to_pass": json.dumps(parse_test_list(row.get("FAIL_TO_PASS"))),
+            "test_files": json.dumps(test_files),
+        },
     )
 
 
@@ -91,4 +105,4 @@ class SweBenchSource:
         dataset = load_dataset(DATASET_NAME)
         for split in self.splits:
             for row in dataset[split]:
-                yield row_to_incident(row)
+                yield row_to_incident(row, split)
